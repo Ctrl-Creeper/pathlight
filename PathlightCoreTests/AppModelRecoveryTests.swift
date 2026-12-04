@@ -522,7 +522,6 @@ final class AppModelRecoveryTests: XCTestCase {
             activityMonitor: monitor,
             activityAttribution: stubActivityAttribution,
             activitySizeProviders: { _ in ActivitySizeProviders(size: { _ in 4_096 }) },
-            claimWatchFolder: { _ in nil },
             activityEventStore: store,
             longTermWatchTargets: LongTermWatchTargetStore(
                 persistence: UserDefaultsLongTermWatchTargetPersistence(defaults: defaults)
