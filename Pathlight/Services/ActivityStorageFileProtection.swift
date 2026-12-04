@@ -59,10 +59,25 @@ nonisolated enum ActivityStorageFileProtection {
     static func advanceRecordsGenerationWhileLocked(in directory: URL) throws {
         let settingsURL = directory.appending(path: settingsFileName)
         var settings: [String: Any] = [:]
-        if let data = try? Data(contentsOf: settingsURL),
-           let object = try? JSONSerialization.jsonObject(with: data),
-           let stored = object as? [String: Any] {
+        do {
+            let data = try Data(contentsOf: settingsURL)
+            let object = try JSONSerialization.jsonObject(with: data)
+            guard let stored = object as? [String: Any] else {
+                throw CocoaError(
+                    .propertyListReadCorrupt,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "watches.json did not contain a JSON object"
+                    ]
+                )
+            }
             settings = stored
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            settings = [:]
+        } catch let error as NSError
+            where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            settings = [:]
+        } catch let error as POSIXError where error.code == .ENOENT {
+            settings = [:]
         }
         let epoch = (settings["records_epoch"] as? NSNumber)?.uint64Value ?? 0
         settings["records_epoch"] = NSNumber(value: epoch &+ 1)

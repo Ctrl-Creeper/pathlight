@@ -362,15 +362,19 @@ impl Journal {
         // a journal of a few hundred megabytes.
         let root = crate::paths::normalize(&root_path);
         let asked = (self.path.clone(), root.clone(), limit, bucket_interval_secs);
-        let Ok(mut file) = fs::File::open(&self.path) else {
-            return Ok(crate::history::Builder::new(
-                &root_path,
-                bucket_interval_secs,
-                limit,
-                &query,
-                SystemTime::now(),
-            )
-            .finish());
+        let mut file = match fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(crate::history::Builder::new(
+                    &root_path,
+                    bucket_interval_secs,
+                    limit,
+                    &query,
+                    SystemTime::now(),
+                )
+                .finish());
+            }
+            Err(error) => return Err(error.into()),
         };
         let resumed = take_resume(&asked, &query).filter(|resume| resume.still_holds(&mut file));
         let mut resume = resumed.unwrap_or_else(|| Resume {

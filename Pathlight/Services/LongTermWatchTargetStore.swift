@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 nonisolated struct LongTermWatchTargetOptions: Codable, Equatable, Sendable {
     /// Changes smaller than this are not recorded. Editable while a watch
@@ -176,13 +177,20 @@ protocol LongTermWatchTargetPersisting: AnyObject {
 }
 
 final class UserDefaultsLongTermWatchTargetPersistence: LongTermWatchTargetPersisting {
-    private enum Key {
+    enum Key {
         static let targets = "longTermWatchTargets"
+        static let corruptedTargetsBackup = "longTermWatchTargets.corruptedBackup"
     }
+
+    private static let logger = Logger(
+        subsystem: "com.pathlight.app",
+        category: "LongTermWatchTargetPersistence"
+    )
 
     private let defaults: UserDefaults
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    private(set) var lastPersistenceError: String?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -196,6 +204,11 @@ final class UserDefaultsLongTermWatchTargetPersistence: LongTermWatchTargetPersi
         do {
             return try decoder.decode([LongTermWatchTarget].self, from: data)
         } catch {
+            lastPersistenceError = "Failed to decode long-term watch targets: \(error.localizedDescription)"
+            Self.logger.error(
+                "Failed to decode long-term watch targets; backing up raw bytes before returning empty list: \(error.localizedDescription, privacy: .public)"
+            )
+            defaults.set(data, forKey: Key.corruptedTargetsBackup)
             return []
         }
     }
@@ -204,8 +217,12 @@ final class UserDefaultsLongTermWatchTargetPersistence: LongTermWatchTargetPersi
         do {
             let data = try encoder.encode(targets)
             defaults.set(data, forKey: Key.targets)
+            lastPersistenceError = nil
         } catch {
-            defaults.removeObject(forKey: Key.targets)
+            lastPersistenceError = "Failed to encode long-term watch targets: \(error.localizedDescription)"
+            Self.logger.error(
+                "Failed to encode long-term watch targets; preserving previously saved targets: \(error.localizedDescription, privacy: .public)"
+            )
         }
     }
 

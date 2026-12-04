@@ -27,6 +27,11 @@ nonisolated struct WatchSessionModel: Equatable, Sendable {
     /// Oldest events dropped once `maxRetainedEvents` is exceeded, so a storm
     /// cannot grow memory without bound.
     private(set) var droppedEventCount = 0
+    /// Cumulative totals across the entire session, independent of UI event
+    /// retention truncation at `maxRetainedEvents`.
+    private var totalNetByteDelta: Int64
+    private var totalEventCount: Int
+    private var totalUnknownSizeEventCount: Int
     /// Events appended or merged by the most recent `append`; cleared by the
     /// coordinator before each stream event so consumers only see real changes.
     private(set) var latestChanges: [ChangedEvent] = []
@@ -48,6 +53,9 @@ nonisolated struct WatchSessionModel: Equatable, Sendable {
         self.startedAt = startedAt
         self.events = events
         self.eventIDs = events.map { _ in UUID() }
+        self.totalNetByteDelta = events.compactMap(\.byteDelta).reduce(Int64(0), +)
+        self.totalEventCount = events.count
+        self.totalUnknownSizeEventCount = events.filter { $0.byteDelta == nil }.count
         self.lastObservedEventID = lastObservedEventID
         self.historyState = historyState
         self.startFailureMessage = startFailureMessage
@@ -68,6 +76,17 @@ nonisolated struct WatchSessionModel: Equatable, Sendable {
                        event.timestamp >= existing.timestamp
                }),
                let mergedEvent = Self.merge(events[index], with: event) {
+                let previousEvent = events[index]
+                if let previousDelta = previousEvent.byteDelta {
+                    totalNetByteDelta -= previousDelta
+                } else {
+                    totalUnknownSizeEventCount -= 1
+                }
+                if let mergedDelta = mergedEvent.byteDelta {
+                    totalNetByteDelta += mergedDelta
+                } else {
+                    totalUnknownSizeEventCount += 1
+                }
                 events[index] = mergedEvent
                 let id = eventIDs[index]
                 if changed[id] == nil {
@@ -78,6 +97,12 @@ nonisolated struct WatchSessionModel: Equatable, Sendable {
                 let id = UUID()
                 events.append(event)
                 eventIDs.append(id)
+                totalEventCount += 1
+                if let delta = event.byteDelta {
+                    totalNetByteDelta += delta
+                } else {
+                    totalUnknownSizeEventCount += 1
+                }
                 order.append(id)
                 changed[id] = event
             }
@@ -178,9 +203,9 @@ nonisolated struct WatchSessionModel: Equatable, Sendable {
             rootPath: rootPath,
             startedAt: startedAt,
             endedAt: endedAt,
-            netByteDelta: events.compactMap(\.byteDelta).reduce(Int64(0), +),
-            eventCount: events.count,
-            unknownSizeEventCount: events.filter { $0.byteDelta == nil }.count
+            netByteDelta: totalNetByteDelta,
+            eventCount: totalEventCount,
+            unknownSizeEventCount: totalUnknownSizeEventCount
         )
     }
 }

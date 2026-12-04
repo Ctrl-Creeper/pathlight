@@ -37,6 +37,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var launchAtLoginNudgeDismissed =
         UserDefaults.standard.bool(forKey: AppModel.launchAtLoginNudgeDismissedKey)
 
+    private static let logger = Logger(subsystem: "com.pathlight.app", category: "AppModel")
     private static let launchAtLoginNudgeDismissedKey = "launchAtLoginNudgeDismissed"
     private static let preferencePersistenceDebounce: RunLoop.SchedulerTimeType.Stride = .milliseconds(50)
 
@@ -51,9 +52,9 @@ final class AppModel: ObservableObject {
     private var activityHistoryTask: Task<Void, Never>?
     private var activityHistoryTaskID: UUID?
     private var lastEventDrivenHistoryRefreshAt: [String: Date] = [:]
-    /// How long the last history read took. A read is the whole journal, and
-    /// the refresh it serves must not cost more than the watching does.
-    private var lastHistoryLoadDuration: TimeInterval = 0
+    /// How long the last history read took per watched root. Kept per root
+    /// and capped so one slow read cannot stall unrelated folders.
+    private var lastHistoryLoadDurations: [String: TimeInterval] = [:]
     private var lastFlushDrivenStoragePolicyAt = Date.distantPast
     /// The core's hosts trim hourly; this is the same job on the same file.
     private static let storagePolicyInterval: TimeInterval = 10 * 60
@@ -87,6 +88,7 @@ final class AppModel: ObservableObject {
     private enum MonitoringStatusSource: Hashable {
         case journal
         case encryptionKey
+        case storagePolicy
     }
     private var monitoringStatusMessages: [MonitoringStatusSource: String] = [:]
     private var watcherStartFailures: [String: String] = [:]
@@ -255,7 +257,10 @@ final class AppModel: ObservableObject {
         }
         Task { @MainActor [weak self] in
             do {
-                let events = try await activityEventStore.loadEvents(rootPath: rootPath, limit: 200_000)
+                let events = try await activityEventStore.loadEvents(
+                    rootPath: rootPath,
+                    limit: Int(UInt32.max)
+                )
                 self?.write(ActivityExportService.csv(events), to: destination)
             } catch {
                 self?.lastErrorMessage = "Pathlight could not read the activity history."
@@ -812,17 +817,20 @@ final class AppModel: ObservableObject {
         }
     }
 
+    static func historyRefreshThrottleInterval(forLastLoadDuration duration: TimeInterval) -> TimeInterval {
+        min(max(1, duration * 2), 15)
+    }
+
     // Event-driven refreshes are throttled per root: the first fires
     // immediately, later ones coalesce into one trailing refresh so sustained
     // churn costs at most one reload per second. The core carries a repeated
     // read on from where the last one stopped, so only the first is a whole
     // journal; the measured duration below covers the reads that still are.
     private func scheduleEventDrivenHistoryRefresh(rootPath: URL) {
-        // At most a tenth of the time spent reading: a 200 MB journal takes
-        // seconds to read, and re-reading it every second on a folder that
-        // never goes quiet kept three cores and gigabytes busy doing it.
-        let throttleInterval = max(1, lastHistoryLoadDuration * 10)
         let key = rootPath.standardizedFileURL.path
+        let throttleInterval = Self.historyRefreshThrottleInterval(
+            forLastLoadDuration: lastHistoryLoadDurations[key] ?? 0
+        )
         let now = Date()
         if let lastRefreshAt = lastEventDrivenHistoryRefreshAt[key],
            now.timeIntervalSince(lastRefreshAt) < throttleInterval {
@@ -885,7 +893,8 @@ final class AppModel: ObservableObject {
                     bucketInterval: bucketInterval,
                     query: query
                 )
-                self.lastHistoryLoadDuration = Date().timeIntervalSince(started)
+                let key = rootPath.standardizedFileURL.path
+                self.lastHistoryLoadDurations[key] = Date().timeIntervalSince(started)
                 guard !Task.isCancelled, self.activityHistoryTaskID == taskID else {
                     return
                 }
@@ -901,6 +910,10 @@ final class AppModel: ObservableObject {
                 guard !Task.isCancelled, self.activityHistoryTaskID == taskID else {
                     return
                 }
+                Self.logger.error(
+                    "Failed to load activity history for \(rootPath.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+                self.lastErrorMessage = "Pathlight could not read the activity history: \(error.localizedDescription)"
                 self.activityHistory = nil
                 self.activityDashboardHistories.removeValue(forKey: rootPath.standardizedFileURL.path)
             }
@@ -1616,6 +1629,7 @@ final class AppModel: ObservableObject {
     private func refreshMonitoringStatusMessage() {
         monitoringStatusMessage = monitoringStatusMessages[.journal]
             ?? monitoringStatusMessages[.encryptionKey]
+            ?? monitoringStatusMessages[.storagePolicy]
             ?? watcherStartFailures.sorted(by: { $0.key < $1.key }).first?.value
     }
 
@@ -1705,12 +1719,21 @@ final class AppModel: ObservableObject {
                 }
                 self?.activityStoragePolicyTask = nil
                 self?.activityStoragePolicyTaskID = nil
+                self?.setMonitoringStatus(nil, for: .storagePolicy)
                 self?.refreshActivityStorageUsage()
             } catch {
-                // A cleanup failure should not interrupt disk activity monitoring.
+                // A cleanup failure should not interrupt disk activity monitoring,
+                // but it must be logged and surfaced in monitoring status.
+                Self.logger.error(
+                    "Failed to enforce activity storage policy: \(error.localizedDescription, privacy: .public)"
+                )
                 if self?.activityStoragePolicyTaskID == taskID {
                     self?.activityStoragePolicyTask = nil
                     self?.activityStoragePolicyTaskID = nil
+                    self?.setMonitoringStatus(
+                        "Pathlight could not enforce activity storage limits: \(error.localizedDescription)",
+                        for: .storagePolicy
+                    )
                 }
             }
         }
