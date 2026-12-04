@@ -138,6 +138,72 @@ final class LongTermWatchTargetStoreTests: XCTestCase {
         XCTAssertEqual(updatedTargets.first?.checkpoint, checkpoint)
         XCTAssertEqual(persistence.savedTargets, [updatedTargets])
     }
+
+    func testSaveTargetsEncodingFailurePreservesPreviouslySavedTargets() {
+        let defaults = makeIsolatedLongTermWatchDefaults()
+        let persistence = UserDefaultsLongTermWatchTargetPersistence(defaults: defaults)
+        let validTarget = LongTermWatchTarget(
+            rootPath: URL(filePath: "/Users/example/Documents", directoryHint: .isDirectory)
+        )
+        persistence.saveTargets([validTarget])
+
+        let unencodableTarget = LongTermWatchTarget(
+            rootPath: URL(filePath: "/Users/example/Invalid", directoryHint: .isDirectory),
+            options: LongTermWatchTargetOptions(
+                minimumRecordedByteDelta: 1_024,
+                aggregationWindow: .nan,
+                recordsFileNames: true
+            )
+        )
+        persistence.saveTargets([unencodableTarget])
+
+        XCTAssertNotNil(persistence.lastPersistenceError)
+        XCTAssertEqual(persistence.loadTargets(), [validTarget])
+    }
+
+    func testLoadTargetsDecodingFailureBacksUpRawData() {
+        let defaults = makeIsolatedLongTermWatchDefaults()
+        let persistence = UserDefaultsLongTermWatchTargetPersistence(defaults: defaults)
+        let corrupted = Data("{ broken json".utf8)
+        defaults.set(corrupted, forKey: UserDefaultsLongTermWatchTargetPersistence.Key.targets)
+
+        XCTAssertEqual(persistence.loadTargets(), [])
+        XCTAssertNotNil(persistence.lastPersistenceError)
+        XCTAssertEqual(
+            defaults.data(forKey: UserDefaultsLongTermWatchTargetPersistence.Key.corruptedTargetsBackup),
+            corrupted
+        )
+    }
+
+    func testAdvanceRecordsGenerationRefusesToOverwriteMalformedWatchesJSON() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "pathlight-protection-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let watchesURL = directory.appending(path: "watches.json")
+        let malformed = Data("{ malformed".utf8)
+        try malformed.write(to: watchesURL)
+
+        XCTAssertThrowsError(
+            try ActivityStorageFileProtection.advanceRecordsGenerationWhileLocked(in: directory)
+        )
+        XCTAssertEqual(try Data(contentsOf: watchesURL), malformed)
+    }
+
+    func testAdvanceRecordsGenerationCreatesWatchesJSONWhenMissing() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "pathlight-protection-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        try ActivityStorageFileProtection.advanceRecordsGenerationWhileLocked(in: directory)
+
+        let watchesURL = directory.appending(path: "watches.json")
+        let data = try Data(contentsOf: watchesURL)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual((object["records_epoch"] as? NSNumber)?.uint64Value, 1)
+    }
 }
 
 private final class RecordingLongTermWatchTargetPersistence: LongTermWatchTargetPersisting {

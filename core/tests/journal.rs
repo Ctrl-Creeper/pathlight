@@ -464,3 +464,25 @@ fn a_repeated_history_read_matches_a_fresh_one_after_appends_and_rewrites() {
     journal.forget_root(ROOT).unwrap();
     assert_eq!(read().event_count, 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn load_history_returns_error_when_journal_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = at(dir.path());
+    journal.append(vec![event("a.bin", 1)]).unwrap();
+
+    let path = dir.path().join("activity-events.jsonl");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let result = journal.load_history(ROOT.to_owned(), 10, 3_600, Default::default());
+    // Restore permissions before assertions so tempdir cleanup always succeeds.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(
+        result.is_err(),
+        "expected error when journal file is unreadable"
+    );
+}

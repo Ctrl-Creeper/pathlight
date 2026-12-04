@@ -149,7 +149,8 @@ impl SizeIndex {
     /// over-reported delta the next time that file changes, which is what a
     /// file first seen after a restart already costs.
     pub fn at(path: PathBuf, key_source: Option<PathBuf>, keep_days: u32) -> Self {
-        let (loaded, written) = load(&path, key_source.as_deref(), cutoff(keep_days));
+        let (loaded, written) = load(&path, key_source.as_deref(), cutoff(keep_days))
+            .unwrap_or_else(|_| (HashMap::new(), 0));
         let sizes = loaded
             .into_iter()
             .map(|(path, baseline)| (path, baseline.size))
@@ -247,7 +248,7 @@ impl SizeIndex {
         };
         // The storage transaction is always outermost; attribution releases
         // its in-memory locks before asking Storage to persist.
-        let (lines, compacting) = {
+        let (pending, compacting) = {
             let mut state = file.state.lock().unwrap();
             if state.lines.is_empty() && !force {
                 return Ok(());
@@ -255,8 +256,22 @@ impl SizeIndex {
             let compacting = force || state.written + state.lines.len() >= file.compact_at;
             (std::mem::take(&mut state.lines), compacting)
         };
+        let restore_pending = |pending: Vec<String>| {
+            if !pending.is_empty() {
+                let mut state = file.state.lock().unwrap();
+                let mut restored = pending;
+                restored.append(&mut state.lines);
+                state.lines = restored;
+            }
+        };
         let key = match &file.key_source {
-            Some(journal) if encrypt => Some(crate::crypt::key_or_create(journal)?),
+            Some(journal) if encrypt => match crate::crypt::key_or_create(journal) {
+                Ok(key) => Some(key),
+                Err(error) => {
+                    restore_pending(pending);
+                    return Err(error);
+                }
+            },
             _ => None,
         };
         let lines = match compacting {
@@ -264,12 +279,18 @@ impl SizeIndex {
                 // Another host may have appended since this instance loaded.
                 // Rebase local pending operations onto the locked on-disk
                 // state instead of publishing a stale in-memory snapshot.
-                let (mut merged, _) = load(
+                let (mut merged, _) = match load(
                     &file.path,
                     file.key_source.as_deref(),
                     cutoff(file.keep_days),
-                );
-                apply(&mut merged, &lines);
+                ) {
+                    Ok(loaded) => loaded,
+                    Err(error) => {
+                        restore_pending(pending);
+                        return Err(error);
+                    }
+                };
+                apply(&mut merged, &pending);
                 // The rewrite is where what aged out actually goes, from the
                 // file and from memory alike. Compaction happens on writes, so
                 // an index that is growing is an index that gets pruned.
@@ -277,20 +298,31 @@ impl SizeIndex {
                 // line is forgotten in memory while its line survives on disk —
                 // one delta, the same cost as a line that never reached the
                 // file. Hold both locks at once if that ever shows up.
+                let mut lines: Vec<String> = merged
+                    .iter()
+                    .filter_map(|(path, held)| {
+                        line(path.clone(), Some(held.size), held.recorded_at.clone())
+                    })
+                    .collect();
+                lines.sort();
+                if let Err(error) = write(&file.path, &lines, key.as_ref(), false) {
+                    restore_pending(pending);
+                    return Err(error);
+                }
                 self.sizes
                     .lock()
                     .unwrap()
                     .retain(|key, _| merged.contains_key(key));
-                let mut lines: Vec<String> = merged
-                    .into_iter()
-                    .filter_map(|(path, held)| line(path, Some(held.size), held.recorded_at))
-                    .collect();
-                lines.sort();
                 lines
             }
-            false => lines,
+            false => {
+                if let Err(error) = write(&file.path, &pending, key.as_ref(), true) {
+                    restore_pending(pending);
+                    return Err(error);
+                }
+                pending
+            }
         };
-        write(&file.path, &lines, key.as_ref(), !compacting)?;
         let mut state = file.state.lock().unwrap();
         state.written = match compacting {
             true => lines.len(),
@@ -482,29 +514,53 @@ fn cutoff(keep_days: u32) -> Option<SystemTime> {
 }
 
 /// The baselines in `path`, and how many lines they took, or nothing when
-/// there is no file yet.
+/// there is no file yet. Read or decryption failures are returned as errors
+/// so compaction never overwrites an unreadable or undecryptable index.
 fn load(
     path: &Path,
     key_source: Option<&Path>,
     cutoff: Option<SystemTime>,
-) -> (HashMap<String, Baseline>, usize) {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return (HashMap::new(), 0);
+) -> Result<(HashMap<String, Baseline>, usize), CoreError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((HashMap::new(), 0));
+        }
+        Err(error) => return Err(error.into()),
     };
     // Only fetched when a line is actually encrypted: reading a plaintext
     // file must not create a key, let alone open a keychain.
-    let key = key_source
-        .filter(|_| {
-            text.lines()
-                .any(|line| line.starts_with(crate::crypt::PREFIX))
-        })
-        .and_then(crate::crypt::key);
+    let has_encrypted = text
+        .lines()
+        .any(|line| line.starts_with(crate::crypt::PREFIX));
+    let key = match (has_encrypted, key_source) {
+        (true, Some(source)) => match crate::crypt::key(source) {
+            Some(key) => Some(key),
+            None => {
+                return Err(CoreError::Encoding {
+                    message:
+                        "size index contains encrypted lines but decryption key is unavailable"
+                            .into(),
+                });
+            }
+        },
+        (true, None) => {
+            return Err(CoreError::Encoding {
+                message: "size index contains encrypted lines but no key source was provided"
+                    .into(),
+            });
+        }
+        (false, _) => None,
+    };
     let mut sizes = HashMap::new();
     let mut written = 0;
     for line in text.lines().filter(|line| !line.is_empty()) {
-        let Some(entry) = crate::journal::readable(line, key.as_ref())
-            .and_then(|json| serde_json::from_str::<Entry>(&json).ok())
-        else {
+        let Some(json) = crate::journal::readable(line, key.as_ref()) else {
+            return Err(CoreError::Encoding {
+                message: "size index contains an encrypted line that could not be decrypted".into(),
+            });
+        };
+        let Ok(entry) = serde_json::from_str::<Entry>(&json) else {
             continue;
         };
         written += 1;
@@ -531,7 +587,7 @@ fn load(
             ),
         };
     }
-    (sizes, written)
+    Ok((sizes, written))
 }
 
 fn apply(sizes: &mut HashMap<String, Baseline>, lines: &[String]) {
@@ -679,15 +735,35 @@ fn write(
         }
         payload.push('\n');
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true);
-    match append {
-        true => options.append(true),
-        false => options.write(true).truncate(true),
-    };
-    let mut file = options.open(path)?;
-    crate::journal::set_permissions(path, 0o600)?;
+    if append {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        crate::journal::set_permissions(path, 0o600)?;
+        std::io::Write::write_all(&mut file, payload.as_bytes())?;
+        return Ok(());
+    }
+    let mut temp_name = path
+        .file_name()
+        .map(std::ffi::OsString::from)
+        .unwrap_or_else(|| std::ffi::OsString::from("size-index"));
+    temp_name.push(".tmp");
+    let temp = path.with_file_name(temp_name);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&temp)?;
+    crate::journal::set_permissions(&temp, 0o600)?;
     std::io::Write::write_all(&mut file, payload.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    std::fs::rename(&temp, path)?;
     Ok(())
 }
 
@@ -999,4 +1075,40 @@ pub(crate) fn unix_seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_aborts_without_overwriting_when_index_cannot_be_decrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_path = dir.path().join("activity-size-index.jsonl");
+        let original = format!("{}not-decryptable-without-key\n", crate::crypt::PREFIX);
+        std::fs::write(&index_path, &original).unwrap();
+
+        let index = SizeIndex::at(index_path.clone(), None, 0);
+        let err = index.persist_inner(false, true).unwrap_err();
+        assert!(matches!(err, CoreError::Encoding { .. }), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&index_path).unwrap(), original);
+        assert!(!dir.path().join("activity-size-index.jsonl.tmp").exists());
+    }
+
+    #[test]
+    fn compaction_rewrites_atomically_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_path = dir.path().join("activity-size-index.jsonl");
+        let index = SizeIndex::at(index_path.clone(), None, 0);
+        index.note("/tmp/a.bin".into(), Some(128));
+        index.persist().unwrap();
+
+        index.note("/tmp/a.bin".into(), Some(256));
+        index.persist_inner(false, true).unwrap();
+
+        assert!(!dir.path().join("activity-size-index.jsonl.tmp").exists());
+        let (reloaded, written) = load(&index_path, None, None).unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(reloaded.get("/tmp/a.bin").map(|b| b.size), Some(256));
+    }
 }
