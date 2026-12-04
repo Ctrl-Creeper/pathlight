@@ -481,5 +481,8 @@ fn load_history_returns_error_when_journal_is_unreadable() {
     // Restore permissions before assertions so tempdir cleanup always succeeds.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    assert!(result.is_err(), "expected error when journal file is unreadable");
+    assert!(
+        result.is_err(),
+        "expected error when journal file is unreadable"
+    );
 }

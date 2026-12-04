@@ -538,8 +538,9 @@ fn load(
             Some(key) => Some(key),
             None => {
                 return Err(CoreError::Encoding {
-                    message: "size index contains encrypted lines but decryption key is unavailable"
-                        .into(),
+                    message:
+                        "size index contains encrypted lines but decryption key is unavailable"
+                            .into(),
                 });
             }
         },
@@ -556,8 +557,7 @@ fn load(
     for line in text.lines().filter(|line| !line.is_empty()) {
         let Some(json) = crate::journal::readable(line, key.as_ref()) else {
             return Err(CoreError::Encoding {
-                message: "size index contains an encrypted line that could not be decrypted"
-                    .into(),
+                message: "size index contains an encrypted line that could not be decrypted".into(),
             });
         };
         let Ok(entry) = serde_json::from_str::<Entry>(&json) else {
