@@ -493,6 +493,84 @@ final class AppModelRecoveryTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
+    func testHistoryRefreshThrottleIntervalIsBounded() {
+        XCTAssertEqual(AppModel.historyRefreshThrottleInterval(forLastLoadDuration: 0), 1)
+        XCTAssertEqual(AppModel.historyRefreshThrottleInterval(forLastLoadDuration: 0.2), 1)
+        XCTAssertEqual(AppModel.historyRefreshThrottleInterval(forLastLoadDuration: 3), 6)
+        XCTAssertEqual(AppModel.historyRefreshThrottleInterval(forLastLoadDuration: 20), 15)
+    }
+
+    func testRefreshActivityHistoryFailureSurfacesLastErrorMessage() async throws {
+        let monitor = RecoveryTestMonitor()
+        let scan = RecoveryScanGate(blockingScan: -1, monitor: monitor)
+        let store = FailingHistoryAndPolicyEventStore()
+        let (model, _, root) = makeModel(monitor: monitor, scan: scan, eventStore: store)
+
+        model.refreshActivityHistory(rootPath: root)
+
+        try await eventually("history refresh error surfaced") {
+            model.lastErrorMessage?.contains("could not read the activity history") == true
+        }
+        XCTAssertNil(model.activityHistory)
+    }
+
+    func testEnforceStoragePolicyFailureSurfacesMonitoringStatusMessage() async throws {
+        let monitor = RecoveryTestMonitor()
+        let scan = RecoveryScanGate(blockingScan: -1, monitor: monitor)
+        let store = FailingHistoryAndPolicyEventStore()
+        let (model, _, _) = makeModel(monitor: monitor, scan: scan, eventStore: store)
+
+        model.activityDetailedRetentionDays += 1
+
+        try await eventually("storage policy failure surfaced") {
+            model.monitoringStatusMessage?.contains("could not enforce activity storage limits") == true
+        }
+    }
+
+    func testExportHistoryCSVRequestsFullUInt32MaxLimit() async throws {
+        let monitor = RecoveryTestMonitor()
+        let scan = RecoveryScanGate(blockingScan: -1, monitor: monitor)
+        let store = RecordingExportLimitEventStore()
+        let exportURL = FileManager.default.temporaryDirectory
+            .appending(path: "pathlight-export-\(UUID().uuidString).csv")
+        addTeardownBlock { try? FileManager.default.removeItem(at: exportURL) }
+
+        let suite = "AppModelRecoveryTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let root = URL(filePath: "/tmp/pathlight-export-\(UUID().uuidString)", directoryHint: .isDirectory)
+        var actions = AppSystemActions.inert
+        actions.presentSavePanel = { _ in exportURL }
+        let model = AppModel(dependencies: AppDependencies(
+            systemActions: actions,
+            activityMonitor: monitor,
+            activityAttribution: stubActivityAttribution,
+            activitySizeProviders: { _ in ActivitySizeProviders(size: { _ in 4_096 }) },
+            activityEventStore: store,
+            longTermWatchTargets: LongTermWatchTargetStore(
+                persistence: UserDefaultsLongTermWatchTargetPersistence(defaults: defaults)
+            ),
+            activityBaselineService: ActivityBaselineService(
+                measurementProvider: { _ in
+                    ActivityBaselineService.Measurement(
+                        allocatedSize: 0,
+                        identity: ActivityBaselineService.ObjectIdentity(device: 1, inode: 1)
+                    )
+                },
+                contentsProvider: { scan.contents(at: $0) }
+            ),
+            activityStoragePreferences: FixedActivityStoragePreferencesStore(encryptNewData: false),
+            launchAtLoginService: RecoveryTestLoginService()
+        ))
+
+        model.exportHistoryCSV(rootPath: root)
+
+        try await eventually("CSV export requested full limit") {
+            store.recordedLimit != nil
+        }
+        XCTAssertEqual(store.recordedLimit, Int(UInt32.max))
+    }
+
     private var detailedOptions: LongTermWatchTargetOptions {
         LongTermWatchTargetOptions(minimumRecordedByteDelta: 1, aggregationWindow: 0, recordsFileNames: true, exclusionPatterns: [])
     }
@@ -757,4 +835,36 @@ private final class RecoveryCallCounter: @unchecked Sendable {
             return calls
         }
     }
+}
+
+private final class FailingHistoryAndPolicyEventStore: ActivityEventStoring, @unchecked Sendable {
+    func append(_ events: [DiskActivityEvent]) async throws {}
+    func loadEvents(rootPath: URL, limit: Int) async throws -> [DiskActivityEvent] {
+        throw RecoveryStoreError.injectedFailure
+    }
+    func enforceStoragePolicy(
+        _ preferences: ActivityStoragePreferences,
+        eventJournalLimitBytes: Int64,
+        now: Date
+    ) async throws {
+        throw RecoveryStoreError.injectedFailure
+    }
+}
+
+private final class RecordingExportLimitEventStore: ActivityEventStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var limit: Int?
+
+    var recordedLimit: Int? { lock.withLock { limit } }
+
+    func append(_ events: [DiskActivityEvent]) async throws {}
+    func loadEvents(rootPath: URL, limit: Int) async throws -> [DiskActivityEvent] {
+        lock.withLock { self.limit = limit }
+        return []
+    }
+    func enforceStoragePolicy(
+        _ preferences: ActivityStoragePreferences,
+        eventJournalLimitBytes: Int64,
+        now: Date
+    ) async throws {}
 }

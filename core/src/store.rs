@@ -174,7 +174,7 @@ impl Storage {
         expected_epoch: u64,
     ) -> Result<bool, CoreError> {
         let _guard = self.lock()?;
-        let settings = self.settings_unlocked();
+        let settings = self.settings_unlocked()?;
         if settings.records_epoch != expected_epoch {
             return Ok(false);
         }
@@ -195,7 +195,7 @@ impl Storage {
         expected_epoch: u64,
     ) -> Result<bool, CoreError> {
         let _guard = self.lock()?;
-        if self.settings_unlocked().records_epoch != expected_epoch {
+        if self.settings_unlocked()?.records_epoch != expected_epoch {
             return Ok(false);
         }
         index.persist_while_locked()?;
@@ -305,7 +305,7 @@ impl Storage {
     /// uninstall to do it.
     pub fn forget_records(&self) -> io::Result<()> {
         let _guard = self.lock()?;
-        let mut settings = self.settings_unlocked();
+        let mut settings = self.settings_unlocked()?;
         settings.records_epoch = settings.records_epoch.wrapping_add(1);
         settings.records_reset_at_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -761,24 +761,27 @@ impl Storage {
     }
 
     /// What was saved, or the defaults. A file this build cannot parse reads
-    /// as the defaults rather than as an error the user cannot act on.
+    /// as the defaults for read-only callers; mutating paths refuse to overwrite.
     fn settings(&self) -> Settings {
         let Ok(_guard) = self.lock() else {
             return Settings::default();
         };
-        self.settings_unlocked()
+        self.settings_unlocked().unwrap_or_default()
     }
 
-    fn settings_unlocked(&self) -> Settings {
-        fs::read_to_string(self.dir().join(WATCHES_FILE))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+    fn settings_unlocked(&self) -> io::Result<Settings> {
+        let text = match fs::read_to_string(self.dir().join(WATCHES_FILE)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+            Err(error) => return Err(error),
+        };
+        serde_json::from_str(&text)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     fn update_settings<T>(&self, update: impl FnOnce(&mut Settings) -> T) -> io::Result<T> {
         let _guard = self.lock()?;
-        let mut settings = self.settings_unlocked();
+        let mut settings = self.settings_unlocked()?;
         let result = update(&mut settings);
         self.save_unlocked(&settings)?;
         Ok(result)
@@ -1437,5 +1440,22 @@ mod tests {
         // The diary names watched folders, so it goes when the records do.
         storage.forget_records().unwrap();
         assert!(storage.log_tail(50).is_empty());
+    }
+
+    #[test]
+    fn update_settings_refuses_to_overwrite_malformed_watches_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::at(dir.path());
+        let watches_path = dir.path().join(WATCHES_FILE);
+        let malformed = "{ not valid json";
+        fs::write(&watches_path, malformed).unwrap();
+
+        let err = storage.set_encrypting(true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&watches_path).unwrap(), malformed);
+
+        let forget_err = storage.forget_records().unwrap_err();
+        assert_eq!(forget_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&watches_path).unwrap(), malformed);
     }
 }

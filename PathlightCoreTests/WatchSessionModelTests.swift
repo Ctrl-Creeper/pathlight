@@ -101,6 +101,33 @@ struct WatchSessionModelStormTests {
         #expect(session.droppedEventCount == 10)
         #expect(session.events.first?.path.lastPathComponent == "file10")
     }
+
+    @Test("summary retains cumulative totals after events are dropped past the retention cap")
+    func summaryRetainsCumulativeTotalsPastCap() {
+        let root = URL(filePath: "/Users/example", directoryHint: .isDirectory)
+        var session = WatchSessionModel(rootPath: root)
+        let total = WatchSessionModel.maxRetainedEvents + 10
+        let events = (0..<total).map { index in
+            DiskActivityEvent(
+                kind: .modified,
+                path: root.appending(path: "file\(index)"),
+                rootPath: root,
+                timestamp: Date(timeIntervalSince1970: TimeInterval(index)),
+                byteDelta: index < 3 ? nil : 10,
+                confidence: index < 3 ? .unknown : .confirmed,
+                previousPath: nil,
+                affectedItemCount: 1
+            )
+        }
+        session.append(events)
+
+        let summary = session.summary()
+        #expect(session.events.count == WatchSessionModel.maxRetainedEvents)
+        #expect(session.droppedEventCount == 10)
+        #expect(summary.eventCount == total)
+        #expect(summary.unknownSizeEventCount == 3)
+        #expect(summary.netByteDelta == Int64(total - 3) * 10)
+    }
 }
 
 @Suite("Watch session model change tracking")
